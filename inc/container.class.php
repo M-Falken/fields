@@ -38,6 +38,14 @@ class PluginFieldsContainer extends CommonDBTM
 
     public static $rightname = 'config';
 
+    /**
+     * Values of the items being added, not stored yet
+     */
+    private static ?WeakMap $pending_values = null;
+
+    /** @var array<int, array<string, mixed>>|null */
+    private static ?array $containers = null;
+
     public static function canCreate(): bool
     {
         return self::canUpdate();
@@ -242,6 +250,54 @@ class PluginFieldsContainer extends CommonDBTM
         /** @var DBmysql $DB */
         global $DB;
 
+        // Quarantine generated class files: hides stale ones from the autoloader, purged once migration succeeds.
+        foreach (glob(PLUGINFIELDS_CLASS_PATH . '/*.class.php') ?: [] as $existing_file) {
+            if (str_ends_with($existing_file, 'dropdown.class.php')) {
+                continue;
+            }
+
+            rename($existing_file, $existing_file . '.bak');
+        }
+
+        // Disable oversized-table containers instead of crashing.
+        $obj               = new self();
+        $active_containers = $obj->find(['is_active' => 1]);
+        foreach ($active_containers as $container) {
+            if (empty($container['itemtypes'])) {
+                continue;
+            }
+
+            $itemtypes = PluginFieldsToolbox::decodeJSONItemtypes($container['itemtypes']);
+            if (!is_array($itemtypes)) {
+                continue;
+            }
+
+            $too_long = false;
+            foreach ($itemtypes as $itemtype) {
+                $table = getTableForItemType(self::getClassname($itemtype, $container['name']));
+                if (strlen($table) > 64) {
+                    $too_long = true;
+                    break;
+                }
+            }
+
+            if (!$too_long) {
+                continue;
+            }
+
+            $DB->update(
+                self::getTable(),
+                ['is_active' => 0],
+                ['id' => $container['id']],
+            );
+
+            $migration->addWarningMessage(sprintf(
+                __('Container #%1$d (%2$s) disabled: table name too long. Rename it from its edit form to reactivate it.', 'fields'),
+                $container['id'],
+                $container['name'],
+            ));
+        }
+
         // -> 0.90-1.3: generated class moved
         // Drop them, they will be regenerated
         $obj        = new self();
@@ -444,7 +500,22 @@ class PluginFieldsContainer extends CommonDBTM
         $obj        = new self();
         $containers = $obj->find();
         foreach ($containers as $container) {
+            $itemtypes = PluginFieldsToolbox::decodeJSONItemtypes($container['itemtypes']);
+            if (is_array($itemtypes)) {
+                foreach ($itemtypes as $itemtype) {
+                    if (strlen(getTableForItemType(self::getClassname($itemtype, $container['name']))) > 64) {
+                        // Table name still too long: the container was just disabled above, skip it.
+                        continue 2;
+                    }
+                }
+            }
+
             self::create($container);
+        }
+
+        // Migration succeeded: remaining quarantined files are stale for good.
+        foreach (glob(PLUGINFIELDS_CLASS_PATH . '/*.class.php.bak') ?: [] as $stale_file) {
+            unlink($stale_file);
         }
 
         return true;
@@ -637,7 +708,39 @@ class PluginFieldsContainer extends CommonDBTM
             $input['itemtypes'] = json_encode(array_values($itemtypes));
         }
 
+        if (
+            (int) ($input['is_active'] ?? 0) === 1
+            && $this->getOversizedTable($input['name'] ?? null) !== null
+        ) {
+            Session::AddMessageAfterRedirect(__('Table name too long: rename the container to reactivate it.', 'fields'), false, ERROR);
+
+            return false;
+        }
+
         return $input;
+    }
+
+    /**
+     * Get the first generated table name exceeding the MySQL 64 chars limit.
+     *
+     * @param string|null $name Container name to check, defaults to the current one.
+     */
+    private function getOversizedTable(?string $name = null): ?string
+    {
+        $name ??= $this->fields['name'];
+        $itemtypes = PluginFieldsToolbox::decodeJSONItemtypes($this->fields['itemtypes'] ?? '');
+        if (!is_array($itemtypes)) {
+            return null;
+        }
+
+        foreach ($itemtypes as $itemtype) {
+            $table = getTableForItemType(self::getClassname($itemtype, $name));
+            if (strlen($table) > 64) {
+                return $table;
+            }
+        }
+
+        return null;
     }
 
     private function areValidItemtypeNames(array $itemtypes): bool
@@ -755,6 +858,8 @@ class PluginFieldsContainer extends CommonDBTM
     // phpcs:ignore PSR1.Methods.CamelCapsMethodName
     public function post_addItem()
     {
+        self::$containers = null;
+
         if (!isset($this->input['clone']) || !$this->input['clone']) {
             //create profiles associated to this container
             PluginFieldsProfile::createForContainer($this);
@@ -874,6 +979,20 @@ class PluginFieldsContainer extends CommonDBTM
     }
 
     // phpcs:ignore PSR1.Methods.CamelCapsMethodName
+    public function post_updateItem($history = true)
+    {
+        parent::post_updateItem($history);
+        self::$containers = null;
+    }
+
+    // phpcs:ignore PSR1.Methods.CamelCapsMethodName
+    public function post_purgeItem()
+    {
+        parent::post_purgeItem();
+        self::$containers = null;
+    }
+
+    // phpcs:ignore PSR1.Methods.CamelCapsMethodName
     public function pre_deleteItem()
     {
         /** @var DBmysql $DB */
@@ -939,6 +1058,9 @@ class PluginFieldsContainer extends CommonDBTM
 
     public static function preItemPurge($item)
     {
+        /** @var DBmysql $DB */
+        global $DB;
+
         $itemtype           = $item::class;
         $containers         = new self();
         $founded_containers = $containers->find();
@@ -946,8 +1068,13 @@ class PluginFieldsContainer extends CommonDBTM
             $itemtypes = PluginFieldsToolbox::decodeJSONItemtypes($container['itemtypes']);
             if (in_array($itemtype, $itemtypes)) {
                 $classname = self::getClassname($itemtype, $container['name']);
-                $fields    = new $classname();
-                $fields->deleteByCriteria(['items_id' => $item->fields['id']], true);
+                if (!$DB->tableExists(getTableForItemType($classname))) {
+                    // Disabled oversized container: no table to purge from.
+                    continue;
+                }
+
+                $fields = new $classname();
+                $fields->deleteByCriteria(['itemtype' => $itemtype, 'items_id' => $item->fields['id']], true);
             }
         }
 
@@ -957,6 +1084,207 @@ class PluginFieldsContainer extends CommonDBTM
     public static function getTypeName($nb = 0)
     {
         return __('Block', 'fields');
+    }
+
+    /**
+     * Rename an oversized-table container, then reactivate it.
+     *
+     * @param int    $id       Container ID.
+     * @param string $new_name New internal name.
+     */
+    public static function renameOversizedContainer(int $id, string $new_name): bool
+    {
+        /** @var DBmysql $DB */
+        global $DB;
+
+        $container = new self();
+        if (!$container->getFromDB($id)) {
+            Session::AddMessageAfterRedirect(sprintf(__('Unknown container #%d.', 'fields'), $id), false, ERROR);
+
+            return false;
+        }
+
+        $itemtypes = PluginFieldsToolbox::decodeJSONItemtypes($container->fields['itemtypes']);
+        if (!is_array($itemtypes) || $itemtypes === []) {
+            Session::AddMessageAfterRedirect(__('No associated item type.', 'fields'), false, ERROR);
+
+            return false;
+        }
+
+        if ($container->getOversizedTable() === null) {
+            Session::AddMessageAfterRedirect(__('Container is not oversized.', 'fields'), false, ERROR);
+
+            return false;
+        }
+
+        // getSystemNameFromLabel() falls back to a random name when no alphanumeric char remains
+        if (preg_match('/[\da-z]/i', $new_name) !== 1) {
+            Session::AddMessageAfterRedirect(__('Invalid name.', 'fields'), false, ERROR);
+
+            return false;
+        }
+
+        $toolbox  = new PluginFieldsToolbox();
+        $new_name = $toolbox->getSystemNameFromLabel($new_name);
+
+        $too_long_tables = [];
+        foreach ($itemtypes as $itemtype) {
+            $table = getTableForItemType(self::getClassname($itemtype, $new_name));
+            if (strlen($table) > 64) {
+                $too_long_tables[] = $table;
+            }
+        }
+
+        if ($too_long_tables !== []) {
+            Session::AddMessageAfterRedirect(sprintf(
+                __('Still too long: %s.', 'fields'),
+                implode(', ', $too_long_tables),
+            ), false, ERROR);
+
+            return false;
+        }
+
+        $found = $container->find(['name' => $new_name]);
+        foreach ($found as $other) {
+            if ((int) $other['id'] === $id) {
+                continue;
+            }
+
+            $other_itemtypes = PluginFieldsToolbox::decodeJSONItemtypes($other['itemtypes']);
+            if (is_array($other_itemtypes) && array_intersect($itemtypes, $other_itemtypes) !== []) {
+                Session::AddMessageAfterRedirect(__('Name already used for this item type.', 'fields'), false, ERROR);
+
+                return false;
+            }
+        }
+
+        $plugin = new Plugin();
+        $plugin->getFromDBbyDir('fields');
+
+        $migration = new Migration((string) ($plugin->fields['version'] ?? ''));
+
+        $old_name = $container->fields['name'];
+
+        foreach ($itemtypes as $itemtype) {
+            $new_table = getTableForItemType(self::getClassname($itemtype, $new_name));
+            $old_table = getTableForItemType(self::getClassname($itemtype, $old_name));
+
+            if ($new_table !== $old_table && $DB->tableExists($new_table)) {
+                Session::AddMessageAfterRedirect(sprintf(__('Table %s already exists.', 'fields'), $new_table), false, ERROR);
+
+                return false;
+            }
+        }
+
+        $claimed_orphans = [];
+        $data_preserved  = false;
+        foreach ($itemtypes as $itemtype) {
+            $new_table = getTableForItemType(self::getClassname($itemtype, $new_name));
+
+            $old_table = getTableForItemType(self::getClassname($itemtype, $old_name));
+            if (!$DB->tableExists($old_table)) {
+                $old_table = self::findOrphanTableForContainer($id, $itemtype, $claimed_orphans);
+            }
+
+            if ($old_table === null || !$DB->tableExists($old_table)) {
+                continue;
+            }
+
+            $claimed_orphans[] = $old_table;
+
+            // Rename even when empty: install() only creates base columns, not the custom field ones.
+            if (countElementsInTable($old_table) > 0) {
+                $data_preserved = true;
+            }
+
+            $migration->renameTable($old_table, $new_table);
+        }
+
+        $DB->clearSchemaCache();
+
+        $migration->executeMigration();
+
+        $container->update([
+            'id'        => $id,
+            'name'      => $new_name,
+            'is_active' => 1,
+        ]);
+
+        $container->getFromDB($id);
+        self::create($container->fields);
+
+        $message = $data_preserved
+            ? sprintf(__('Renamed to "%s" and reactivated, existing data preserved.', 'fields'), $new_name)
+            : sprintf(__('Renamed to "%s" and reactivated, no existing data found.', 'fields'), $new_name);
+        Session::AddMessageAfterRedirect($message, false, INFO);
+
+        return true;
+    }
+
+    /**
+     * Find an orphaned table belonging to this container.
+     *
+     * @param int      $container_id     Container ID.
+     * @param string   $itemtype         Item type the orphan table must have been generated for.
+     * @param string[] $already_claimed  Orphan tables already assigned to another itemtype in this call.
+     */
+    private static function findOrphanTableForContainer(int $container_id, string $itemtype, array $already_claimed): ?string
+    {
+        /** @var DBmysql $DB */
+        global $DB;
+
+        $orphaned = array_diff(
+            PluginFieldsMigration::checkContainerTablesConsistency()['orphaned'],
+            $already_claimed,
+        );
+
+        // Primary match: `plugin_fields_containers_id` and `itemtype` are both DEFAULTed
+        // at table creation time, a link that survives any later name corruption. Matching
+        // on both is required when a container spans several item types, since every one
+        // of its orphan tables shares the same `plugin_fields_containers_id` default.
+        $by_default = [];
+        foreach ($orphaned as $table) {
+            $matches_container = false;
+            $matches_itemtype  = false;
+            foreach ($DB->listFields($table) as $column) {
+                if ($column['Field'] === 'plugin_fields_containers_id' && (int) $column['Default'] === $container_id) {
+                    $matches_container = true;
+                }
+
+                if ($column['Field'] === 'itemtype' && $column['Default'] === $itemtype) {
+                    $matches_itemtype = true;
+                }
+            }
+
+            if ($matches_container && $matches_itemtype) {
+                $by_default[] = $table;
+            }
+        }
+
+        if (count($by_default) === 1) {
+            return $by_default[0];
+        }
+
+        // Fallback for tables predating that default: match by custom field columns.
+        $expected_columns = PluginFieldsMigration::getValidFieldsForContainer($container_id);
+        if ($expected_columns === []) {
+            return null;
+        }
+
+        sort($expected_columns);
+
+        $base_columns = ['id', 'items_id', 'itemtype', 'plugin_fields_containers_id', 'entities_id'];
+        $candidates   = [];
+        foreach (array_diff($orphaned, $by_default) as $table) {
+            $columns = array_diff(array_column($DB->listFields($table), 'Field'), $base_columns);
+            sort($columns);
+
+            if ($columns === $expected_columns) {
+                $candidates[] = $table;
+            }
+        }
+
+        return count($candidates) === 1 ? $candidates[0] : null;
     }
 
     public function showForm($ID, $options = [])
@@ -1089,9 +1417,30 @@ HTML;
         echo '<tr>';
         echo '<td>' . __('Active') . ' : </td>';
         echo '<td>';
-        Dropdown::showYesNo('is_active', $this->fields['is_active']);
+        $oversized_table = $this->isNewID($ID) ? null : $this->getOversizedTable();
+        if ($oversized_table !== null) {
+            // Reactivation goes through the rename form below.
+            echo Dropdown::getYesNo(0);
+        } else {
+            Dropdown::showYesNo('is_active', $this->fields['is_active']);
+        }
+
         echo '</td>';
         echo '</tr>';
+
+        if ($oversized_table !== null) {
+            echo '<tr class="tab_bg_2">';
+            echo '<td colspan="2">';
+            echo sprintf(__('Table name too long (%s):', 'fields'), $oversized_table);
+            echo '</td>';
+            echo '<td>';
+            echo Html::input('new_name', ['placeholder' => __('New name', 'fields')]);
+            echo '</td>';
+            echo '<td>';
+            echo '<button type="submit" name="rename_oversized" class="btn btn-primary">' . __('Rename and reactivate', 'fields') . '</button>';
+            echo '</td>';
+            echo '</tr>';
+        }
 
         $this->showFormButtons($options);
 
@@ -1146,7 +1495,8 @@ HTML;
      */
     public static function showFormSubtype($params, $display = false)
     {
-        $out = "<script type='text/javascript'>jQuery('#tab_tr').hide();</script>";
+        $out = '';
+        $tab_tr_display = 'hide';
         if (isset($params['type']) && $params['type'] == 'domtab' && class_exists($params['itemtype'])) {
             $dbu = new DbUtils();
             $item = $dbu->getItemForItemtype($params['itemtype']);
@@ -1184,10 +1534,13 @@ HTML;
                             'display' => false,
                         ],
                     );
-                    $out .= "<script type='text/javascript'>jQuery('#tab_tr').show();</script>";
+                    $tab_tr_display = 'show';
                 }
             }
         }
+
+        $out .= sprintf("<div hidden data-fields-tab-tr='%s'></div>", $tab_tr_display);
+        $out .= Html::script('/plugins/fields/js/container_subtype.js', [], false);
 
         if ($display === false) {
             return $out;
@@ -1240,26 +1593,38 @@ HTML;
         /** @var DBmysql $DB */
         global $DB;
 
-        $condition = [
-            'is_active' => 1,
-        ];
-        if ($type !== 'all') {
-            $condition[] = ['type' => $type];
-        }
-
         if (!$DB->tableExists(self::getTable())) {
             return [];
         }
 
         $itemtypes = [];
-        $container = new self();
-        $found     = $container->find($condition, 'label');
+        $found     = array_filter(
+            self::getContainers(),
+            fn(array $container): bool => $container['is_active'] == 1 && ($type === 'all' || $container['type'] === $type),
+        );
+
+        if (
+            $found === []
+            || Session::isCron()
+            || !isset($_SESSION['glpiactiveprofile']['id'])
+            || $_SESSION['glpiactiveprofile']['id'] == null
+        ) {
+            return $itemtypes;
+        }
+
+        // First pass: entity restriction. Visibility is computed once per entity instead of
+        // once per container, as getSonsOf() of a high level entity can be thousands of rows.
+        $visible           = [];
+        $active_entities   = array_flip($_SESSION['glpiactiveentities']);
+        $visible_by_entity = [];
         foreach ($found as $item) {
-            //entities restriction
-            if (!in_array($item['entities_id'], $_SESSION['glpiactiveentities'])) {
+            if (!isset($active_entities[(int) $item['entities_id']])) {
                 if ($item['is_recursive'] == 1) {
-                    $entities = getSonsOf('glpi_entities', $item['entities_id']);
-                    if (array_intersect($entities, $_SESSION['glpiactiveentities']) === []) {
+                    $visible_by_entity[$item['entities_id']] ??= array_intersect_key(
+                        array_flip(getSonsOf('glpi_entities', $item['entities_id'])),
+                        $active_entities,
+                    ) !== [];
+                    if (!$visible_by_entity[$item['entities_id']]) {
                         continue;
                     }
                 } else {
@@ -1267,17 +1632,18 @@ HTML;
                 }
             }
 
-            if (Session::isCron() || !isset($_SESSION['glpiactiveprofile']['id'])) {
-                continue;
-            }
+            $visible[$item['id']] = $item;
+        }
 
+        // Rights of the active profile on all visible containers, in a single query.
+        $rights = PluginFieldsProfile::getRightsOnContainers(
+            (int) $_SESSION['glpiactiveprofile']['id'],
+            array_keys($visible),
+        );
+
+        foreach ($visible as $item) {
             //profiles restriction
-            if (isset($_SESSION['glpiactiveprofile']['id']) && $_SESSION['glpiactiveprofile']['id'] != null && $item['id'] > 0) {
-                $right = PluginFieldsProfile::getRightOnContainer($_SESSION['glpiactiveprofile']['id'], $item['id']);
-                if ($right < READ) {
-                    continue;
-                }
-            } else {
+            if (($rights[$item['id']] ?? 0) < READ) {
                 continue;
             }
 
@@ -1300,34 +1666,29 @@ HTML;
 
     public static function getUsedItemtypes($type = 'all', $must_be_active = false)
     {
-        /** @var DBmysql $DB */
-        global $DB;
         $itemtypes = [];
-        $where     = [];
+        $containers = array_filter(
+            self::getContainers(),
+            fn(array $container): bool => ($type === 'all' || $container['type'] === $type)
+                && (!$must_be_active || $container['is_active'] == 1),
+        );
 
-        if ($type !== 'all') {
-            $where['type'] = $type;
-        }
-
-        if ($must_be_active) {
-            $where['is_active'] = 1;
-        }
-
-        $iterator = $DB->request([
-            'SELECT'   => 'itemtypes',
-            'DISTINCT' => true,
-            'FROM'     => self::getTable(),
-            'WHERE'    => $where,
-        ]);
-
-        foreach ($iterator as $data) {
-            $jsonitemtype = PluginFieldsToolbox::decodeJSONItemtypes($data['itemtypes']);
+        foreach (array_unique(array_column($containers, 'itemtypes')) as $json_itemtypes) {
+            $jsonitemtype = PluginFieldsToolbox::decodeJSONItemtypes($json_itemtypes);
             if (is_array($jsonitemtype)) {
                 $itemtypes = array_merge($itemtypes, $jsonitemtype);
             }
         }
 
         return $itemtypes;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    private static function getContainers(): array
+    {
+        return self::$containers ??= (new self())->find([], 'label');
     }
 
     public function getTabNameForItem(CommonGLPI $item, $withtemplate = 0)
@@ -1442,7 +1803,7 @@ HTML;
 
         $obj = new $classname();
 
-        $exist = $obj->getFromDBByCrit(['items_id' => $items_id]);
+        $exist = $obj->getFromDBByCrit(['itemtype' => $itemtype, 'items_id' => $items_id]);
 
         // Convert "multiple" values into a JSON string
         $multiple_fields_iterator = $DB->request([
@@ -1487,7 +1848,7 @@ HTML;
         $obj = $dbu->getItemForItemtype($classname);
 
         if ($obj !== false) {
-            if ($obj->getFromDBByCrit(['items_id' => $items_id]) === false) {
+            if ($obj->getFromDBByCrit(['itemtype' => $itemtype, 'items_id' => $items_id]) === false) {
                 // add fields data
                 $obj->add($data);
             } else {
@@ -1747,6 +2108,9 @@ HTML;
 
         $stored_values = self::getStoredValues($container, $itemtype, (int) ($data['items_id'] ?? 0));
 
+        // Set while a form destination creates the item: only the fields the form provides are then mandatory
+        $form_fields = PluginFieldsDestinationField::getFieldsProvidedByForm($itemtype, (int) ($data['items_id'] ?? 0));
+
         foreach ($fields as $field) {
             if (!$field['is_active']) {
                 continue;
@@ -1763,6 +2127,11 @@ HTML;
                 $itemtype_key = sprintf('itemtype_%s', $name);
                 $items_id_key = sprintf('items_id_%s', $name);
 
+                // not submitted during a massive action (ex: clone) as for the other field types
+                if ($massiveaction && !isset($data[$items_id_key])) {
+                    continue;
+                }
+
                 $is_unchanged_reference = isset($stored_values[$itemtype_key], $stored_values[$items_id_key], $data[$itemtype_key], $data[$items_id_key])
                     && $stored_values[$itemtype_key] === $data[$itemtype_key]
                     && (int) $stored_values[$items_id_key] === (int) $data[$items_id_key];
@@ -1777,12 +2146,14 @@ HTML;
                         continue;
                     }
                 }
-            } elseif (isset($data[$name])) {
-                $value = $data[$name];
-            } elseif (isset($data['plugin_fields_' . $name . 'dropdowns_id'])) {
-                $value = $data['plugin_fields_' . $name . 'dropdowns_id'];
-            } elseif ($massiveaction) {
-                continue;
+            } else {
+                // Key chosen from the field type: a leftover column named after the field must not hide a dropdown value
+                $value_key = $field['type'] === 'dropdown' ? sprintf('plugin_fields_%sdropdowns_id', $name) : $name;
+                if (isset($data[$value_key])) {
+                    $value = $data[$value_key];
+                } elseif ($massiveaction) {
+                    continue;
+                }
             }
 
             //translate label
@@ -1791,6 +2162,7 @@ HTML;
 
             if (
                 !self::isMandatoryCheckBypassed($data)
+                && ($form_fields === null || in_array((int) $field['id'], $form_fields, true))
                 && $field['mandatory'] == 1
                 && (
                     empty($value)
@@ -1937,7 +2309,7 @@ HTML;
         }
 
         $values_obj = (new DbUtils())->getItemForItemtype(self::getClassname($itemtype, $container->fields['name']));
-        if ($values_obj === false || !$values_obj->getFromDBByCrit(['items_id' => $items_id])) {
+        if ($values_obj === false || !$values_obj->getFromDBByCrit(['itemtype' => $itemtype, 'items_id' => $items_id])) {
             return [];
         }
 
@@ -2005,6 +2377,56 @@ HTML;
         return $id;
     }
 
+    /**
+     * Find the active tab containers of the item's type having at least one field submitted in the item input
+     *
+     * @param CommonDBTM $item Item instance
+     *
+     * @return int[]
+     */
+    private static function findSubmittedTabContainers(CommonDBTM $item): array
+    {
+        $container  = new self();
+        $containers = $container->find([
+            'is_active' => 1,
+            'type'      => ['!=', 'dom'],
+        ]);
+
+        $c_ids = [];
+        foreach ($containers as $data) {
+            if (
+                in_array($item::class, PluginFieldsToolbox::decodeJSONItemtypes($data['itemtypes']))
+                && Session::haveAccessToEntity($data['entities_id'], $data['is_recursive'])
+            ) {
+                $c_ids[] = (int) $data['id'];
+            }
+        }
+
+        if ($c_ids === []) {
+            return [];
+        }
+
+        $fields = (new PluginFieldsField())->find([
+            'plugin_fields_containers_id' => $c_ids,
+            'is_active'                   => 1,
+            'type'                        => ['!=', 'header'],
+        ], 'plugin_fields_containers_id');
+
+        $submitted = [];
+        foreach ($fields as $field) {
+            $input_keys = [
+                $field['name'],
+                sprintf('plugin_fields_%sdropdowns_id', $field['name']),
+                sprintf('items_id_%s', $field['name']),
+            ];
+            if (array_intersect($input_keys, array_keys($item->input)) !== []) {
+                $submitted[] = (int) $field['plugin_fields_containers_id'];
+            }
+        }
+
+        return array_values(array_unique($submitted));
+    }
+
     public static function findAllContainers($itemtype)
     {
         $condition = ['is_active' => 1];
@@ -2044,19 +2466,23 @@ HTML;
      */
     public static function postItemAdd(CommonDBTM $item)
     {
+        PluginFieldsDestinationField::registerCreatedItem($item);
+        self::$pending_values?->offsetUnset($item);
+
         if (array_key_exists('_plugin_fields_data', $item->input)) {
-            $data             = $item->input['_plugin_fields_data'];
-            $data['itemtype'] = $item::class;
-            $data['items_id'] = $item->getID();
-            $data['entities_id'] = $item->isEntityAssign() ? $item->getEntityID() : 0;
-            //update data
             $container = new self();
-            if ($container->updateFieldsValues($data, $item->getType(), isset($_REQUEST['massiveaction']))) {
-                return true;
+            foreach (self::getSubmittedContainersData($item) as $data) {
+                $data['itemtype'] = $item::class;
+                $data['items_id'] = $item->getID();
+                $data['entities_id'] = $item->isEntityAssign() ? $item->getEntityID() : 0;
+                //update data
+                if (!$container->updateFieldsValues($data, $item->getType(), isset($_REQUEST['massiveaction']))) {
+                    $item->input = [];
+                    return $item;
+                }
             }
 
-            $item->input = [];
-            return $item;
+            return true;
         }
 
         return true;
@@ -2074,24 +2500,56 @@ HTML;
     {
         self::preItem($item);
         if (array_key_exists('_plugin_fields_data', $item->input)) {
-            $data = $item->input['_plugin_fields_data'];
-            $data['itemtype'] = $item::class;
-            $data['entities_id'] = $item->isEntityAssign() ? $item->getEntityID() : 0;
-            //update data
-            $container = new self();
+            // Only save plugin fields if the user can update this specific item.
+            // Automated contexts (cron jobs, API without active profile) bypass this check.
             if (
-                count($data) === 0
-                || $container->updateFieldsValues($data, $item->getType(), isset($_REQUEST['massiveaction']))
+                isset($_SESSION['glpiactiveprofile']['id'])
+                && !$item->canUpdateItem()
             ) {
-                $item->input['date_mod'] = $_SESSION['glpi_currenttime'];
-
+                unset($item->input['_plugin_fields_data']);
+                Session::addMessageAfterRedirect(
+                    __('You do not have the right to modify the fields of this item', 'fields'),
+                    false,
+                    WARNING,
+                );
                 return true;
             }
 
-            return false;
+            $container = new self();
+            foreach (self::getSubmittedContainersData($item) as $data) {
+                $data['itemtype'] = $item::class;
+                $data['entities_id'] = $item->isEntityAssign() ? $item->getEntityID() : 0;
+                //update data
+                if (!$container->updateFieldsValues($data, $item->getType(), isset($_REQUEST['massiveaction']))) {
+                    return false;
+                }
+            }
+
+            $item->input['date_mod'] = $_SESSION['glpi_currenttime'];
+
+            return true;
         }
 
         return true;
+    }
+
+    /**
+     * Get the data to store for each submitted container
+     *
+     * @param CommonDBTM $item Item instance
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private static function getSubmittedContainersData(CommonDBTM $item): array
+    {
+        $data = $item->input['_plugin_fields_data'];
+
+        // data of a single container
+        if (array_key_exists('plugin_fields_containers_id', $data)) {
+            return [$data];
+        }
+
+        return $data;
     }
 
     /**
@@ -2119,10 +2577,16 @@ HTML;
             // generic add/update: both the "dom" and "tab" containers can carry
             // mandatory fields that must be enforced, even though only "dom"
             // fields are actually submitted inline with the main form
-            $c_ids = array_filter(
-                [self::findContainer($item::class, 'dom'), self::findContainer($item::class, 'tab')],
+            // other tab containers whose fields are submitted (ex: massive action on a GLPI item
+            // dropdown field for which the core never displays the plugin field nor its c_id input)
+            $c_ids = array_values(array_unique(array_filter(
+                [
+                    self::findContainer($item::class, 'dom'),
+                    ...self::findSubmittedTabContainers($item),
+                    self::findContainer($item::class, 'tab'),
+                ],
                 static fn($id) => $id !== false,
-            );
+            )));
         }
 
         if ($c_ids === []) {
@@ -2133,7 +2597,7 @@ HTML;
             $item->fields = $item->input;
         }
 
-        $submitted_data = null;
+        $submitted_data = [];
         foreach ($c_ids as $c_id) {
             $loc_c = new PluginFieldsContainer();
             $loc_c->getFromDB($c_id);
@@ -2168,17 +2632,66 @@ HTML;
             }
 
             if ($result !== []) {
-                $submitted_data = $result;
+                $submitted_data[] = $result;
             }
         }
 
-        if ($submitted_data !== null) {
+        if ($item->isNewItem()) {
+            $values_by_container = [];
+            foreach ($submitted_data as $data) {
+                $values_by_container[(int) $data['plugin_fields_containers_id']] = $data;
+            }
+
+            self::$pending_values ??= new WeakMap();
+            self::$pending_values[$item] = $values_by_container;
+        }
+
+        if ($submitted_data !== []) {
             $item->input['_plugin_fields_data'] = $submitted_data;
 
             return true;
         }
 
         return false;
+    }
+
+    /**
+     * Values by container of an item being added
+     * or null if the item is not being added
+     *
+     * @return array<int, array<string, mixed>>|null
+     */
+    private static function getPendingEntry(CommonDBTM $item): ?array
+    {
+        if (!self::$pending_values instanceof WeakMap || $item->isNewItem()) {
+            return null;
+        }
+
+        foreach (self::$pending_values as $added_item => $values) {
+            if ($added_item::class === $item::class && (int) $added_item->getID() === (int) $item->getID()) {
+                return $values;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether the item is being added
+     */
+    private static function isBeingAdded(CommonDBTM $item): bool
+    {
+        return self::getPendingEntry($item) !== null;
+    }
+
+    /**
+     * Container values of an item being added, not stored yet
+     *
+     * @return array<string, mixed>
+     */
+    private static function getPendingValues(CommonDBTM $item, int $c_id): array
+    {
+        return self::getPendingEntry($item)[$c_id] ?? [];
     }
 
     /**
@@ -2208,7 +2721,18 @@ HTML;
 
         //nothing submitted for this container in this request (e.g. untouched Tab)
         //tab containers can't be filled before the item exists, so skip on creation
-        if ($item->isNewItem() && $loc_c->fields['type'] !== 'dom') {
+        //(including the updates triggered while the item is being added)
+        if (($item->isNewItem() || self::isBeingAdded($item)) && $loc_c->fields['type'] !== 'dom') {
+            return [];
+        }
+
+        if (!empty($item->input['_from_assignment'])) {
+            return [];
+        }
+
+        //container hidden by its display conditions: its fields can't be filled
+        $display_condition = new PluginFieldsContainerDisplayCondition();
+        if (!$display_condition->computeDisplayContainer($item, $c_id)) {
             return [];
         }
 
@@ -2227,12 +2751,17 @@ HTML;
         }
 
         if (!$item->isNewItem()) {
-            // merge already persisted values to avoid false positives
+            $data['items_id'] = $item->getID();
+
+            // merge already persisted values to avoid false positives,
+            // or the values still to be stored when the item is being added
             $classname = self::getClassname($item::getType(), $loc_c->fields['name']);
             $dbu       = new DbUtils();
             $obj       = $dbu->getItemForItemtype($classname);
-            if ($obj !== false && $obj->getFromDBByCrit(['items_id' => $item->getID()])) {
+            if ($obj !== false && $obj->getFromDBByCrit(['itemtype' => $item::getType(), 'items_id' => $item->getID()])) {
                 $data += $obj->fields;
+            } else {
+                $data += self::getPendingValues($item, $c_id);
             }
         }
 
@@ -2275,6 +2804,7 @@ HTML;
             [
                 'plugin_fields_containers_id' => $c_id,
                 'type'                        => ['!=', 'header'],
+                'is_active'                   => 1,
             ],
             'ranking',
         );
@@ -2407,7 +2937,9 @@ HTML;
                 }
             } elseif ($item->isNewItem()) {
                 $default = PluginFieldsField::getDefaultValue($field);
-                if ($default !== null) {
+                // an empty dropdown default (0) is not a value, submitting it would fail a mandatory check (ex: clone)
+                $is_dropdown = $field['type'] === 'dropdown' || str_starts_with((string) $field['type'], 'dropdown-');
+                if ($default !== null && (!$is_dropdown || (int) $default !== 0)) {
                     $default_key = $field['type'] === 'dropdown'
                         ? 'plugin_fields_' . $field['name'] . 'dropdowns_id'
                         : $field['name'];
@@ -2565,9 +3097,12 @@ HTML;
                 && !in_array($data['type'], ['dropdown', 'glpi_item'], true)
                 && !preg_match('/^dropdown-.+$/i', (string) $data['type'])
             ) {
-                $default_expression = in_array($data['type'], ['date', 'datetime'], true) && $data['default_value'] === 'now'
-                    ? QueryFunction::now()
-                    : new QueryExpression($DB::quoteValue($data['default_value']));
+                $default_expression = match (true) {
+                    in_array($data['type'], ['date', 'datetime'], true) && $data['default_value'] === 'now' => QueryFunction::now(),
+                    // a quoted default would make COALESCE return a string instead of the INT column type
+                    $data['type'] === 'yesno' => new QueryExpression((string) (int) $data['default_value']),
+                    default => new QueryExpression($DB::quoteValue($data['default_value'])),
+                };
 
                 $opt[$i]['computation'] = QueryFunction::coalesce([
                     'TABLE.' . $data['field_name'],

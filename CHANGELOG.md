@@ -5,7 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
-## [Unreleased]
+## [1.24.8] - 2026-12-04
+
+### Changed
+
+- Make the plugin compatible with the Content Security Policy
+
+### Fixed
+
+- Fix item creation failing when a read-only dropdown field has a default value that is not a valid id
+- Fix default values of inactive fields being saved on item creation
+- Fix form submission error when a multiple dropdown field question is left empty
+- Fix search criterion value on multiple dropdown fields being reset after a search, which emptied the criterion when sorting or paging results
+- Fix item clone failing when a mandatory GLPI item field is in an "Insert in form" block
+- Fix `Some mandatory fields are empty` error displayed when creating an item with an assigned technician
+- Fix ticket staying in the *New* status when a technician is assigned while a field is mandatory for the *Processing (assigned)* status
+- Fix slow display and save of items with additional fields when the values tables are large
+- Fix slow page loads when many entities are active: the containers available to the user were computed with one query per container on every request
+- Fix item clone failing when a mandatory dropdown field has an empty default value
+- Fix search on number fields: `is` / `is not` ignoring values from 1000, `<` / `>` comparing values as text, and `is not` excluding items without value
+- Fix `Some mandatory fields are empty` error on a filled dropdown field when its block table contains a leftover column with the same name
+- Fix GenericObject migration error message to name the required 3.0.x version
+- Fix sort on number fields: values were sorted as text (`1000`, `12345`, `1500`, `999`)
+- Fix blocks and dropdown values left in a deleted entity: declare their entity relation so it is checked and replaced on entity deletion
+- Fix slow forms, lists and saves on large databases: label translations, field definitions and block lists were queried again for every label, list cell and request
+
+## [1.24.7] - 2026-10-28
+
+### Fixed
+
+- Fix item creation failing when a Yes/No field has a non boolean default value
+- Fix mandatory fields of a block hidden by its display conditions blocking the save of an item
+- Fix rendering error `unknown named parameters` for duplicated form
+- Fix fields values updates not applying the expected checks in some cases
+- Fix `Yes/No` field values returned as strings instead of integers in search results
+- Fix ticket observers being able to edit and save additional fields they are not allowed to modify
+- Fix mandatory fields blocking ticket creation from a GLPI form.
+- Fix massive update of fields of a tab block not saved when the item has several tab blocks
+- Disable containers whose table name exceeds MySQL's 64-character limit instead of crashing; rename them from their edit form to reactivate, recovering existing data when a matching table is found.
+- `plugins:fields:check_database` now also reports container/item type pairs with no matching table, and tables with no matching container/item type pair.
+
+## [1.24.6] - 2026-10-06
 
 ### Added
 
